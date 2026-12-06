@@ -8,16 +8,19 @@ RUN --mount=type=cache,target=/root/.npm \
     npm ci --no-audit --no-fund --maxsockets=4 --prefer-offline --offline="${FRONTEND_OFFLINE}"
 COPY web/ ./
 ENV NEXT_PUBLIC_MOCK=0
-RUN npm run build:static
+RUN npm run build:static && node -p "require('./package.json').version" > /tmp/diting-frontend-version
 FROM golang:1.26.3-bookworm AS backend
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
 COPY --from=frontend /src/web/out /src/server/webui/dist
-ARG VERSION=2.8.0
+COPY --from=frontend /tmp/diting-frontend-version /tmp/diting-frontend-version
+ARG VERSION=2.9.0
+ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags embedui \
+    test "${TARGETARCH}" = amd64 && test "${VERSION}" = "$(cat /tmp/diting-frontend-version)" \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags embedui \
     -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o /out/artex ./cmd/artex
 FROM node:22.23.1-bookworm-slim AS node-runtime
 FROM python:3.12-slim-bookworm AS runtime

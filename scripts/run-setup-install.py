@@ -18,6 +18,8 @@ import urllib.request
 from pathlib import Path
 
 dsn = urllib.parse.urlsplit(os.environ.get("DITING_SETUP_PG_DSN", ""))
+# All test HTTP requests target our loopback child. Never route them via system proxies.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 if dsn.scheme not in {"postgres", "postgresql"} or dsn.hostname not in {"localhost", "127.0.0.1"}:
     raise SystemExit("Set DITING_SETUP_PG_DSN to an explicit local PostgreSQL test database")
 database_name = urllib.parse.unquote(dsn.path.removeprefix("/"))
@@ -46,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix="diting-setup-") as folder:
     def request(path, body=None, headers=None, expected=200):
         req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json", **(headers or {})})
         try:
-            with urllib.request.urlopen(req, timeout=15) as response:
+            with opener.open(req, timeout=15) as response:
                 assert response.status == expected, path
                 return response.read()
         except urllib.error.HTTPError as error:

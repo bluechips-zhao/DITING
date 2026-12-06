@@ -34,6 +34,7 @@ web/next-env.d.ts
 !/docs/CHANGELOG.md
 !/docs/RELEASE_NOTES.md
 !/docs/ROADMAP.md
+!/docs/PLATFORM_SUPPORT.md
 
 # os
 .DS_Store

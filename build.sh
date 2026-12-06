@@ -2,7 +2,7 @@
 # ARTEX cross-platform release builder.
 #
 # The default mode builds one target and embeds the already-exported frontend.
-# `./build.sh --release` builds and packages all supported desktop/server targets.
+# `./build.sh --release` cross-compiles candidate targets; runtime support needs separate evidence.
 #
 # Environment variables:
 #   ARTEX_TARGET_OS=linux             One target OS in single-target mode.
@@ -32,7 +32,7 @@ usage() {
 用法：
   ./build.sh                         编译当前系统当前架构
   ./build.sh --target linux/amd64   编译一个指定目标
-  ./build.sh --release               编译并打包全部支持的目标
+  ./build.sh --release               交叉编译并打包候选目标（不代表运行验收）
 
 选项：
   --release              构建 Linux、macOS、Windows 的 amd64/arm64 目标并生成 zip
@@ -90,13 +90,14 @@ done
 command -v go >/dev/null 2>&1 || die "未检测到 Go（项目需要 Go 1.26 或更高版本）"
 
 ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
-if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
-  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    ARTEX_BUILD_VERSION="$(git describe --tags --always --dirty)"
-  else
-    ARTEX_BUILD_VERSION="dev"
-  fi
+if command -v python3 >/dev/null 2>&1; then
+  python_cmd=python3
+elif command -v python >/dev/null 2>&1; then
+  python_cmd=python
+else
+  die "未检测到 Python 3（版本一致性检查需要）"
 fi
+ARTEX_BUILD_VERSION="$($python_cmd -B scripts/release-metadata.py --expected "${ARTEX_BUILD_VERSION:-}")" || die "版本元数据不一致"
 # Release tags are commonly passed as v0.3.3; keep the binary version consistent.
 ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION#v}"
 case "$ARTEX_BUILD_VERSION" in
@@ -168,14 +169,13 @@ package_binary() {
   binary="$1"
   goos="$2"
   goarch="$3"
-  package_name="DITING-${ARTEX_BUILD_VERSION}-${goos}-${goarch}"
+  package_name="artex-${ARTEX_BUILD_VERSION}-${goos}-${goarch}"
   package_root="${ARTEX_PACKAGE_DIR}/${package_name}"
   archive="${ARTEX_PACKAGE_DIR}/${package_name}.zip"
 
   if [ -e "$package_root" ] || [ -L "$package_root" ] || [ -e "$archive" ] || [ -L "$archive" ]; then
     die "打包输出已存在，请先另存旧版本或选择新目录：$archive"
   fi
-  command -v zip >/dev/null 2>&1 || die "打包需要 zip"
   mkdir "$package_root"
   cp "$binary" "$package_root/"
   # 守护启动脚本是正式入口：页面上的一键更新要靠它在进程退出后重新拉起，
@@ -195,12 +195,8 @@ package_binary() {
   rm "$package_root/.skill-manifest"
   cp config.example.json "$package_root/"
   mkdir -p "$package_root/scripts" "$package_root/docs"
-  cp scripts/backup.ps1 scripts/docker_backup.py scripts/requirements-backup.txt "$package_root/scripts/"
-  cp docs/DOCKER_BACKUP.md "$package_root/docs/"
-  for document in README.md INSTALLATION.md DEVELOPMENT.md DATA_AND_BACKUP.md CHANGELOG.md RELEASE_NOTES.md ROADMAP.md; do
-    cp "docs/$document" "$package_root/docs/"
-  done
-  cp AGENTS.md "$package_root/"
+  cp scripts/backup.ps1 scripts/docker_backup.py scripts/requirements-backup.txt scripts/doctor.py "$package_root/scripts/"
+  cp docs/DOCKER_BACKUP.md docs/PLATFORM_SUPPORT.md "$package_root/docs/"
   cp docker-compose.yml .env.example "$package_root/"
   cp LICENSE "$package_root/"
   if [ -f THIRD_PARTY_NOTICES.md ]; then cp THIRD_PARTY_NOTICES.md "$package_root/"; fi
@@ -211,7 +207,8 @@ package_binary() {
     cp web/LICENSE "$package_root/licenses/web-LICENSE"
   fi
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
-  (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
+  cp AGENTS.md "$package_root/"
+  "$python_cmd" -B scripts/create-release-zip.py "$package_root" "$archive"
   ok "Release 压缩包：$archive"
 }
 

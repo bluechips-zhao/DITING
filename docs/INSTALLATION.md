@@ -35,9 +35,9 @@
 
 <a id="docker"></a>
 
-### 应用与数据库 Docker 部署（2.7.0）
+### 应用与数据库 Docker 部署（2.9.0）
 
-2.8 Linux amd64 镜像由固定的 v2.8.0 源码编译应用，复用已发布 2.7 的运行层；已在 GitHub Ubuntu runner 完成空库、鉴权和内嵌页面检查，并校验镜像各层摘要及选定敏感路径。镜像标签为 diting:2.8.0-local。本机 Docker 引擎未参与本次运行；独立 Linux 原生包、macOS 和其他架构仍未验收。也可从源码构建：
+2.9 Linux amd64 镜像在本机 Docker Desktop 由完整 Dockerfile 构建，验证空卷、鉴权、非 root/回环端口、报告脱敏/资产历史及重建保留，镜像各层解码摘要及存储 blob 逐层核验通过。镜像标签为 diting:2.9.0-local。独立 Linux 原生包、macOS 和其他架构仍未验收，只提供交叉编译候选，不列为正式支持。也可从源码构建：
 
 ```powershell
 Copy-Item .env.example .env
@@ -50,7 +50,7 @@ docker compose -p diting ps
 GitHub 发行附件提供应用与 PostgreSQL 镜像归档。将部署包解压，在含 `docker-compose.yml` 的目录运行；镜像路径按实际保存位置填写：
 
 ```powershell
-docker load -i DITING-2.8.0-linux-amd64-image.tar
+docker load -i DITING-2.9.0-linux-amd64-image.tar
 docker load -i PostgreSQL-16.15-linux-amd64-image.tar
 Copy-Item .env.example .env
 # 编辑 .env，填写自己的 POSTGRES_PASSWORD。

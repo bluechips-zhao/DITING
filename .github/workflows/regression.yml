@@ -47,10 +47,16 @@ jobs:
       - run: npm run test && npx tsc --noEmit && npm run build:static
         working-directory: web
       - run: python3 scripts/test_package.py
+      - run: python3 scripts/test_release_metadata.py
+      - run: python3 -B scripts/test_runtime_acceptance.py && python3 -B scripts/test_release_gate.py
+      - run: python3 -B scripts/test_doctor.py
+      - run: python3 -B scripts/test_create_release_zip.py
+      - name: Resolve consistent release version
+        run: echo "DITING_VERSION=$(python3 scripts/release-metadata.py)" >> "$GITHUB_ENV"
       - run: go test -p 1 -count=1 ./... && go vet ./...
       - name: Build isolated consumer package
         env:
-          ARTEX_BUILD_VERSION: 2.4.0
+          ARTEX_BUILD_VERSION: ${{ env.DITING_VERSION }}
           ARTEX_SKIP_FRONTEND: "1"
           ARTEX_SKIP_NPM_CI: "1"
           ARTEX_COMPRESS: "0"
@@ -59,18 +65,18 @@ jobs:
           mkdir -p server/webui/dist
           cp -R web/out/. server/webui/dist/
           ./build.sh --target linux/amd64
-          python3 scripts/check-package.py dist/artex-2.4.0-linux-amd64.zip
+          python3 scripts/check-package.py "dist/artex-${DITING_VERSION}-linux-amd64.zip"
       - name: Verify blank first installation
         env:
           PGPASSWORD: isolated_ci_only
-          DITING_FRESH_PG_DSN: postgres://diting_test:isolated_ci_only@127.0.0.1:5432/diting_fresh?sslmode=disable
-        run: |
-          createdb -h 127.0.0.1 -U diting_test diting_fresh
-          python3 scripts/run-fresh-install.py dist/artex-linux-amd64/artex 2.4.0
-      - name: Verify database setup and model configuration
-        env:
-          PGPASSWORD: isolated_ci_only
+          DITING_FRESH_PG_DSN: postgres://diting_test:isolated_ci_only@127.0.0.1:5432/diting_fresh_ci?sslmode=disable
           DITING_SETUP_PG_DSN: postgres://diting_test:isolated_ci_only@127.0.0.1:5432/diting_setup_ci?sslmode=disable
         run: |
+          createdb -h 127.0.0.1 -U diting_test diting_fresh_ci
           createdb -h 127.0.0.1 -U diting_test diting_setup_ci
-          python3 scripts/run-setup-install.py dist/artex-linux-amd64/artex
+          mkdir -p runtime-receipts
+          python3 -B scripts/runtime-acceptance.py dist/artex-linux-amd64/artex "$DITING_VERSION" --receipt runtime-receipts/linux-amd64.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-runtime-evidence
+          path: runtime-receipts/linux-amd64.json

@@ -2,41 +2,71 @@ name: release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Existing release tag (for example v2.3.0)
+      ref:
+        description: Source ref to build (publishing requires the matching annotated vX.Y.Z tag)
         required: true
+        default: main
         type: string
-
+      publish:
+        description: Publish verified native packages (requires separate human release authorization)
+        required: true
+        default: false
+        type: boolean
 permissions:
-  contents: write # 创建 Release 需要
-
+  contents: read
+concurrency:
+  group: release-${{ inputs.ref }}
+  cancel-in-progress: false
 jobs:
-  # ① 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.version }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: source
+        name: Resolve exact source and version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          version=$(python -B scripts/release-metadata.py)
+          commit=$(git rev-parse HEAD)
+          if [ "$PUBLISH" = "true" ]; then
+            test "$SOURCE_REF" = "v$version"
+            test "$(git cat-file -t "refs/tags/v$version")" = tag
+            test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$commit"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
+      - run: npm ci --no-audit --no-fund
         working-directory: web
-      - run: npm run build:static
+      - run: npm test && npx tsc --noEmit && npm run build:static
         working-directory: web
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/out
-
-  # ② 五平台交叉编译（内嵌前端）+ 打 zip
+          if-no-files-found: error
   binaries:
     needs: frontend
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { goos: linux, goarch: amd64 }
@@ -47,60 +77,147 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.version }}
+          ref: ${{ needs.frontend.outputs.commit }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: server/webui/dist
-      - name: Build and package with build.sh
+      - name: Cross-compile candidate package
         env:
-          ARTEX_TARGET_OS: ${{ matrix.goos }}
-          ARTEX_TARGET_ARCH: ${{ matrix.goarch }}
-          ARTEX_BUILD_VERSION: ${{ inputs.version }}
-          ARTEX_SKIP_FRONTEND: "1"
-          ARTEX_SKIP_NPM_CI: "1"
-          # UPX 自解压 ELF 在部分 Linux 内核、虚拟化和安全策略下会崩溃。
-          # Release 使用 Go linker 裁剪和 zip 压缩，优先保证可移植性。
-          ARTEX_COMPRESS: "0"
-          ARTEX_PACKAGE: "1"
-          ARTEX_PACKAGE_DIR: dist
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+          ARTEX_BUILD_VERSION: ${{ needs.frontend.outputs.version }}
+          ARTEX_SKIP_FRONTEND: '1'
+          ARTEX_COMPRESS: '0'
+          ARTEX_PACKAGE: '1'
         run: |
-          ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
-      - name: Smoke test Linux amd64 binary
-        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        run: dist/artex-linux-amd64/artex -h
+          ./build.sh --target "$TARGET_OS/$TARGET_ARCH"
+          python -B scripts/check-package.py "dist/artex-${ARTEX_BUILD_VERSION}-${TARGET_OS}-${TARGET_ARCH}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: "dist/*.zip"
-      # Linux 生二进制单独上传，供 docker job 复用（免在镜像里重编前端+Go）
-      - if: matrix.goos == 'linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: bin-linux-${{ matrix.goarch }}
-          path: dist/artex-linux-${{ matrix.goarch }}/artex
-
-  # ③ 汇总所有 zip → 创建 GitHub Release
-  release:
-    needs: binaries
-    runs-on: ubuntu-latest
+          name: candidate-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.zip
+          if-no-files-found: error
+  native-runtime:
+    needs: [frontend, binaries]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, goos: linux, goarch: amd64 }
+          - { runner: windows-2025, goos: windows, goarch: amd64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      DITING_VERSION: ${{ needs.frontend.outputs.version }}
+      TARGET_OS: ${{ matrix.goos }}
+      TARGET_ARCH: ${{ matrix.goarch }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          pattern: pkg-*
+          name: candidate-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: packages
+      - name: Locate PostgreSQL tools on Linux
+        if: runner.os == 'Linux'
+        run: echo "DITING_TEST_PG_BIN=$(pg_config --bindir)" >> "$GITHUB_ENV"
+      - name: Locate PostgreSQL tools on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!$env:PGBIN -or !(Test-Path -LiteralPath (Join-Path $env:PGBIN 'initdb.exe'))) {
+            throw 'Runner PostgreSQL tools unavailable; native support remains unverified'
+          }
+          "DITING_TEST_PG_BIN=$env:PGBIN" >> $env:GITHUB_ENV
+      - name: Native package acceptance with disposable database
+        shell: bash
+        run: |
+          mkdir -p receipts
+          python -B scripts/ci-native-acceptance.py --package "packages/artex-${DITING_VERSION}-${TARGET_OS}-${TARGET_ARCH}.zip" --pg-bin "$DITING_TEST_PG_BIN" --version "$DITING_VERSION" --receipt "receipts/${TARGET_OS}-${TARGET_ARCH}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receipt-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: receipts/*.json
+          if-no-files-found: error
+  verified-packages:
+    needs: [frontend, binaries, native-runtime]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-linux-amd64
+          path: verified
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-windows-amd64
+          path: verified
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: receipt-*
           merge-multiple: true
-          path: dist
-      - name: Generate checksums
-        working-directory: dist
-        run: sha256sum *.zip > SHA256SUMS
+          path: receipts
+      - name: Gate exact verified packages
+        env:
+          DITING_VERSION: ${{ needs.frontend.outputs.version }}
+        run: python -B scripts/release-gate.py verified receipts --version "$DITING_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-native-packages
+          path: verified/*
+          if-no-files-found: error
+  publish:
+    if: inputs.publish
+    needs: [frontend, verified-packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.frontend.outputs.commit }}
+          fetch-depth: 0
+      - name: Recheck annotated tag before publication
+        env:
+          DITING_VERSION: ${{ needs.frontend.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.frontend.outputs.commit }}
+        run: |
+          test "$(git cat-file -t "refs/tags/v$DITING_VERSION")" = tag
+          test "$(git rev-parse "refs/tags/v$DITING_VERSION^{commit}")" = "$SOURCE_COMMIT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-native-packages
+          path: verified
+      - name: Recheck downloaded hashes
+        working-directory: verified
+        run: sha256sum --check SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.version }}
+          tag_name: v${{ needs.frontend.outputs.version }}
           files: |
-            dist/*.zip
-            dist/SHA256SUMS
+            verified/*.zip
+            verified/SHA256SUMS
+            verified/RELEASE_MANIFEST.json
+          fail_on_unmatched_files: true
           generate_release_notes: true
